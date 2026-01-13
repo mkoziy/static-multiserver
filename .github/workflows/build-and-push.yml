@@ -1,0 +1,157 @@
+name: Build and Push Docker Image
+
+on:
+  push:
+    branches:
+      - main
+      - develop
+    paths:
+      - 'config/projects.json'
+      - 'scripts/**'
+      - 'Dockerfile'
+      - 'healthcheck.sh'
+      - '.github/workflows/build-and-push.yml'
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+    inputs:
+      force_rebuild:
+        description: 'Force rebuild even if no changes'
+        required: false
+        type: boolean
+        default: false
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+
+jobs:
+  validate:
+    name: Validate Configuration
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Validate JSON config
+        run: |
+          jq empty config/projects.json
+          echo "✅ JSON syntax valid"
+
+      - name: Validate configuration
+        run: |
+          chmod +x scripts/validate-config.sh scripts/parse-config.sh
+          ./scripts/validate-config.sh config/projects.json
+
+  build:
+    name: Build Docker Image
+    runs-on: ubuntu-latest
+    needs: validate
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=sha,prefix={{branch}}-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build and push Docker image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          push: ${{ github.event_name != 'pull_request' }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          build-args: |
+            GITHUB_TOKEN=${{ secrets.REPO_ACCESS_TOKEN }}
+          platforms: linux/amd64,linux/arm64
+
+      - name: Generate build summary
+        if: success()
+        run: |
+          echo "## 🎉 Build Successful" >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Image Tags:**" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "${{ steps.meta.outputs.tags }}" >> $GITHUB_STEP_SUMMARY
+          echo '```' >> $GITHUB_STEP_SUMMARY
+          echo "" >> $GITHUB_STEP_SUMMARY
+          echo "**Projects Built:**" >> $GITHUB_STEP_SUMMARY
+          jq -r '.projects[] | "- \(.name) → \(.endpoint)"' config/projects.json >> $GITHUB_STEP_SUMMARY
+
+  test:
+    name: Test Docker Image
+    runs-on: ubuntu-latest
+    needs: build
+    if: github.event_name != 'pull_request'
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Log in to Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Pull image
+        run: |
+          docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+
+      - name: Run container
+        run: |
+          docker run -d --name test-server -p 8080:80 \
+            ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}:${{ github.ref_name }}
+
+      - name: Wait for container
+        run: sleep 5
+
+      - name: Test health endpoint
+        run: |
+          curl -f http://localhost:8080/health || {
+            echo "❌ Health check failed"
+            docker logs test-server
+            exit 1
+          }
+
+      - name: Test project endpoints
+        run: |
+          jq -r '.projects[] | .endpoint' config/projects.json | while read endpoint; do
+            echo "Testing $endpoint..."
+            curl -f -I http://localhost:8080$endpoint || {
+              echo "❌ Failed to access $endpoint"
+              docker logs test-server
+              exit 1
+            }
+          done
+
+      - name: Cleanup
+        if: always()
+        run: docker rm -f test-server
